@@ -34,6 +34,38 @@
     }
   }
 
+  function encodeRelayTweetId(tweetId) {
+    if (!tweetId) return null;
+    const raw = `Tweet:${String(tweetId)}`;
+    try {
+      if (typeof root.btoa === "function") {
+        return root.btoa(raw);
+      }
+      if (typeof Buffer !== "undefined") {
+        return Buffer.from(raw, "utf8").toString("base64");
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  function decodeRelayTweetId(relayId) {
+    if (typeof relayId !== "string" || !relayId) return null;
+    try {
+      let decoded = "";
+      if (typeof root.atob === "function") {
+        decoded = root.atob(relayId);
+      } else if (typeof Buffer !== "undefined") {
+        decoded = Buffer.from(relayId, "base64").toString("utf8");
+      }
+      const match = decoded.match(/^Tweet:(\d+)$/);
+      return match ? match[1] : null;
+    } catch {
+      return null;
+    }
+  }
+
   function isXApiUrl(url) {
     if (typeof url !== "string" || !url) return false;
     const lower = url.toLowerCase();
@@ -73,8 +105,6 @@
   function parseViewsFromAriaLabel(label) {
     if (typeof label !== "string" || !label) return null;
 
-    // Matches e.g. "4555 replies, 5854 reposts, 66665 likes, 1560 bookmarks, 5480538 views"
-    // as well as common localized view labels.
     const patterns = [
       /(\d[\d,.\s\u00A0]*)\s*views?\b/i,
       /(\d[\d,.\s\u00A0]*)\s*(?:次查看|次觀看|次浏览|件の表示|조회|vues?|Aufrufe?|visualizaciones?|visualizações?|visualizzazioni|просмотр)/i,
@@ -163,7 +193,6 @@
     if (!fs || typeof fs !== "object") return false;
 
     let patched = false;
-    // Unconditionally force false in both defaultConfig and user.config when those maps exist
     if (forceFlagFalse(fs.defaultConfig, true)) patched = true;
     if (fs.user && forceFlagFalse(fs.user.config, true)) patched = true;
     if (forceFlagFalse(fs.debug, false)) patched = true;
@@ -172,12 +201,89 @@
     return patched;
   }
 
+  function resolveRelayRef(source, val) {
+    if (!val || typeof val !== "object") return val;
+    if (typeof val.__ref === "string") {
+      return source.get(val.__ref) || null;
+    }
+    return val;
+  }
+
+  function extractViewCountFromRelayStore(source, relayId, tweetId, depth = 0) {
+    if (!source || typeof source.get !== "function" || depth > 4) return null;
+
+    const lookupId = relayId || (tweetId ? encodeRelayTweetId(tweetId) : null);
+    if (!lookupId) return null;
+
+    let rec = source.get(lookupId);
+    if (!rec && tweetId && relayId) {
+      const encoded = encodeRelayTweetId(tweetId);
+      if (encoded && encoded !== relayId) {
+        rec = source.get(encoded);
+      }
+    }
+    if (!rec || typeof rec !== "object") return null;
+
+    // Unwrap TweetWithVisibilityResults if needed
+    if (rec.__typename === "TweetWithVisibilityResults" && rec.tweet) {
+      const inner = resolveRelayRef(source, rec.tweet);
+      if (inner && inner.__id) {
+        const innerCount = extractViewCountFromRelayStore(source, inner.__id, null, depth + 1);
+        if (innerCount !== null) return innerCount;
+      }
+    }
+
+    // Resolve reposts to the original tweet's impressions
+    const legacy = resolveRelayRef(source, rec.legacy);
+    const rtContainer =
+      resolveRelayRef(source, rec.retweeted_tweet_results) ||
+      resolveRelayRef(source, rec.retweeted_status_result) ||
+      (legacy && resolveRelayRef(source, legacy.retweeted_status_result)) ||
+      (legacy && resolveRelayRef(source, legacy.retweeted_tweet_results));
+
+    if (rtContainer && typeof rtContainer === "object") {
+      const rtTarget = resolveRelayRef(source, rtContainer.result) || rtContainer;
+      if (rtTarget && rtTarget.__id && rtTarget.__id !== rec.__id) {
+        const rtCount = extractViewCountFromRelayStore(source, rtTarget.__id, null, depth + 1);
+        if (rtCount !== null) return rtCount;
+      }
+    }
+
+    // Standard x-web Relay ViewCountInfo record: rec.views -> { __typename: "ViewCountInfo", count: "898" }
+    const viewsRec = resolveRelayRef(source, rec.views);
+    if (viewsRec && typeof viewsRec === "object") {
+      const parsed = parseViewCount(viewsRec.count);
+      if (parsed !== null) return parsed;
+    }
+
+    const extViewsRec = resolveRelayRef(source, rec.ext_views);
+    if (extViewsRec && typeof extViewsRec === "object") {
+      const parsed = parseViewCount(extViewsRec.count);
+      if (parsed !== null) return parsed;
+    }
+
+    if (rec.view_count !== undefined) {
+      const parsed = parseViewCount(rec.view_count);
+      if (parsed !== null) return parsed;
+    }
+    if (rec.viewCount !== undefined) {
+      const parsed = parseViewCount(rec.viewCount);
+      if (parsed !== null) return parsed;
+    }
+
+    return null;
+  }
+
   function unwrapTweetResult(node) {
     if (!node || typeof node !== "object") return null;
     if (node.__typename === "TweetWithVisibilityResults" && node.tweet) {
       return node.tweet;
     }
-    if (node.tweet && typeof node.tweet === "object" && (node.tweet.rest_id || node.tweet.id_str || node.tweet.views)) {
+    if (
+      node.tweet &&
+      typeof node.tweet === "object" &&
+      (node.tweet.rest_id || node.tweet.id_str || node.tweet.id || node.tweet.views)
+    ) {
       return node.tweet;
     }
     return node;
@@ -203,7 +309,6 @@
     const unwrapped = unwrapTweetResult(tweetObj);
     if (!unwrapped || typeof unwrapped !== "object") return null;
 
-    // Resolve reposts to the original post's impressions across both GraphQL and normalized React shapes
     const retweetCandidates = [
       unwrapped.retweeted_status,
       unwrapped.retweeted_tweet,
@@ -263,16 +368,17 @@
       }
 
       const unwrapped = unwrapTweetResult(current);
-      if (unwrapped && (unwrapped.rest_id || unwrapped.id_str)) {
-        const count = extractTweetCount(unwrapped);
-        if (count !== null) {
-          if (unwrapped.rest_id) {
-            setCacheEntry(cache, unwrapped.rest_id, count, maxEntries);
+      if (unwrapped) {
+        const decodedRelayId = typeof unwrapped.id === "string" ? decodeRelayTweetId(unwrapped.id) : null;
+        const primaryId = unwrapped.rest_id || unwrapped.id_str || decodedRelayId;
+        if (primaryId) {
+          const count = extractTweetCount(unwrapped);
+          if (count !== null) {
+            setCacheEntry(cache, primaryId, count, maxEntries);
             extracted++;
-          }
-          if (unwrapped.id_str && unwrapped.id_str !== unwrapped.rest_id) {
-            setCacheEntry(cache, unwrapped.id_str, count, maxEntries);
-            extracted++;
+            if (unwrapped.id_str && unwrapped.id_str !== primaryId) {
+              setCacheEntry(cache, unwrapped.id_str, count, maxEntries);
+            }
           }
         }
       }
@@ -297,6 +403,8 @@
     DEFAULT_SETTINGS,
     normalizeSettings,
     readCachedSettings,
+    encodeRelayTweetId,
+    decodeRelayTweetId,
     isXApiUrl,
     parseStatusUrl,
     parseViewCount,
@@ -304,6 +412,7 @@
     formatExactCount,
     formatViewCount,
     patchFeatureSwitches,
+    extractViewCountFromRelayStore,
     extractViewsFromPayload,
     extractTweetCount,
     setCacheEntry,

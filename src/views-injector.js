@@ -15,11 +15,13 @@
 
   const viewCountCache = new Map();
   let currentSettings = core.readCachedSettings();
+  let cachedRelayEnv = null;
   let rafScheduled = false;
   let observer = null;
 
   const stats = {
     frontend: "unknown",
+    hasRelayStore: false,
     articlesFound: 0,
     nativeCount: 0,
     injectedCount: 0,
@@ -103,7 +105,7 @@
     }
   }
 
-  // --- 2. React Fiber / Props State Extraction ---
+  // --- 2. React Fiber & Relay Store Extraction ---
 
   function getReactFiber(el) {
     if (!el || typeof el !== "object") return null;
@@ -117,16 +119,74 @@
     return null;
   }
 
+  function findRelayEnvFromFiber(startFiber) {
+    let f = startFiber;
+    let steps = 0;
+    while (f && steps < 400) {
+      const p = f.memoizedProps;
+      if (p && typeof p === "object") {
+        const v = p.value;
+        if (v && typeof v === "object") {
+          if (v.environment && typeof v.environment.getStore === "function") {
+            return v.environment;
+          }
+          if (typeof v.getStore === "function") {
+            return v;
+          }
+        }
+        if (p.environment && typeof p.environment.getStore === "function") {
+          return p.environment;
+        }
+      }
+      if (f.stateNode && f.stateNode.environment && typeof f.stateNode.environment.getStore === "function") {
+        return f.stateNode.environment;
+      }
+      f = f.return;
+      steps++;
+    }
+    return null;
+  }
+
+  function getRelaySource(article) {
+    if (!cachedRelayEnv) {
+      const fiber = getReactFiber(article);
+      if (fiber) {
+        cachedRelayEnv = findRelayEnvFromFiber(fiber);
+      }
+    }
+    if (!cachedRelayEnv || typeof cachedRelayEnv.getStore !== "function") {
+      stats.hasRelayStore = false;
+      return null;
+    }
+    try {
+      const store = cachedRelayEnv.getStore();
+      const source = store && typeof store.getSource === "function" ? store.getSource() : null;
+      stats.hasRelayStore = Boolean(source);
+      return source;
+    } catch {
+      cachedRelayEnv = null;
+      stats.hasRelayStore = false;
+      return null;
+    }
+  }
+
   function extractFromProps(props) {
-    if (!props || typeof props !== "object") return { count: null, isFocal: false, tweetMeta: null };
+    if (!props || typeof props !== "object") {
+      return { count: null, isFocal: false, tweetMeta: null, relayId: null };
+    }
 
     const isFocal = props.isFocalTweet === true || props.isFocal === true;
     let count = null;
     let tweetMeta = null;
+    let relayId = null;
 
     if (props.liveCounts && typeof props.liveCounts === "object") {
       const live = core.parseViewCount(props.liveCounts.viewCount);
       if (live !== null) count = live;
+    }
+
+    if (props.tweet && typeof props.tweet === "object" && typeof props.tweet.__id === "string") {
+      relayId = props.tweet.__id;
     }
 
     const candidates = [props.tweet, props.post, props.tweetResult, props.data, props.item];
@@ -167,7 +227,7 @@
       count = core.parseViewCount(props.viewCount);
     }
 
-    return { count, isFocal, tweetMeta };
+    return { count, isFocal, tweetMeta, relayId };
   }
 
   function readFiberInfo(article, actionBar) {
@@ -175,6 +235,7 @@
     let bestCount = null;
     let isFocal = false;
     let tweetMeta = null;
+    let relayId = null;
 
     for (let s = 0; s < startNodes.length; s++) {
       let fiber = getReactFiber(startNodes[s]);
@@ -183,15 +244,17 @@
         const p1 = extractFromProps(fiber.memoizedProps);
         if (p1.isFocal) isFocal = true;
         if (p1.tweetMeta && !tweetMeta) tweetMeta = p1.tweetMeta;
+        if (p1.relayId && !relayId) relayId = p1.relayId;
         if (p1.count !== null) {
           bestCount = bestCount !== null ? Math.max(bestCount, p1.count) : p1.count;
         }
 
-        if (bestCount === null) {
+        if (bestCount === null || !relayId) {
           const p2 = extractFromProps(fiber.pendingProps);
           if (p2.isFocal) isFocal = true;
           if (p2.tweetMeta && !tweetMeta) tweetMeta = p2.tweetMeta;
-          if (p2.count !== null) bestCount = p2.count;
+          if (p2.relayId && !relayId) relayId = p2.relayId;
+          if (p2.count !== null && bestCount === null) bestCount = p2.count;
         }
 
         fiber = fiber.return;
@@ -199,26 +262,23 @@
       }
     }
 
-    return { count: bestCount, isFocal, tweetMeta };
+    return { count: bestCount, isFocal, tweetMeta, relayId };
   }
 
-  // --- 3. Dual-Frontend DOM Inspection (Classic + Base UI/Tailwind) ---
+  // --- 3. Dual-Frontend DOM Inspection (Classic + Relay Base UI/Tailwind) ---
 
   function findTweetArticles() {
-    // Classic React Native Web frontend
     const classic = document.querySelectorAll('article[data-testid="tweet"]');
     if (classic.length > 0) {
       stats.frontend = "classic";
       return Array.from(classic);
     }
 
-    // Redesigned Base UI / Tailwind frontend (no data-testid attributes)
     const allArticles = document.querySelectorAll("article");
     const matched = [];
     for (let i = 0; i < allArticles.length; i++) {
       const article = allArticles[i];
-      const group = findOwnActionBar(article);
-      if (group) {
+      if (findOwnActionBar(article)) {
         matched.push(article);
       }
     }
@@ -232,9 +292,7 @@
     const groups = article.querySelectorAll('[role="group"]');
     for (let i = 0; i < groups.length; i++) {
       const g = groups[i];
-      // Skip action bars belonging to nested quoted <article> cards
       if (g.closest("article") !== article) continue;
-      // Confirm it looks like an engagement action bar (has like/reply/retweet controls or aria-label)
       if (
         g.querySelector('[data-testid="like"], [data-testid="unlike"], [data-testid="reply"], [data-engagement-action]') ||
         g.hasAttribute("aria-label")
@@ -245,8 +303,7 @@
     return null;
   }
 
-  function getTweetMeta(article, fiberMeta) {
-    // Prefer permalink wrapping <time> belonging to this article (not a nested quote)
+  function getTweetMeta(article, fiberMeta, relayId) {
     const times = article.querySelectorAll("time");
     for (let i = 0; i < times.length; i++) {
       if (times[i].closest("article") !== article) continue;
@@ -257,7 +314,6 @@
       }
     }
 
-    // Fallback: first status link owned by this article
     const links = article.querySelectorAll('a[href*="/status/"]');
     for (let i = 0; i < links.length; i++) {
       if (links[i].closest("article") !== article) continue;
@@ -265,7 +321,19 @@
       if (parsed) return parsed;
     }
 
-    return fiberMeta || null;
+    if (fiberMeta) return fiberMeta;
+
+    // Fallback: decode numeric tweet ID directly from Relay __id ("VHdlZXQ6...")
+    const decodedId = core.decodeRelayTweetId(relayId);
+    if (decodedId) {
+      return {
+        handle: "i",
+        tweetId: decodedId,
+        analyticsPath: `/i/status/${decodedId}/analytics`,
+      };
+    }
+
+    return null;
   }
 
   function isFocalTweetOnDetailPage(article, tweetId, fiberIsFocal) {
@@ -275,7 +343,6 @@
     const pathMatch = window.location.pathname.match(/\/status\/(\d+)/);
     if (!pathMatch || pathMatch[1] !== tweetId) return false;
 
-    // On detail pages, X renders views near the timestamp or renders detail metric links
     const analyticsLinks = article.querySelectorAll(`a[href*="/status/${tweetId}/analytics"]`);
     for (let i = 0; i < analyticsLinks.length; i++) {
       if (!analyticsLinks[i].closest(`[${INJECTED_ATTR}]`) && !analyticsLinks[i].closest('[role="group"]')) {
@@ -287,7 +354,6 @@
   }
 
   function hasNativeAnalyticsInActionBar(actionBar) {
-    // Classic frontend: visible <a href=".../analytics"> or [data-testid="analyticsButton"]
     const classicNodes = actionBar.querySelectorAll('a[href$="/analytics"], [data-testid="analyticsButton"]');
     for (let i = 0; i < classicNodes.length; i++) {
       const el = classicNodes[i];
@@ -296,7 +362,6 @@
       if (rect.width > 0 || rect.height > 0) return true;
     }
 
-    // New Base UI frontend: visible button with bar-chart icon or views aria-label
     const buttons = actionBar.querySelectorAll("button, a");
     for (let i = 0; i < buttons.length; i++) {
       const el = buttons[i];
@@ -407,7 +472,6 @@
   }
 
   function insertIntoActionBar(actionBar, slot) {
-    // Support both Classic X ([data-testid="like"/"unlike"]) and redesigned Base UI ([data-engagement-action="like"])
     const likeControl =
       actionBar.querySelector('[data-testid="like"]') ||
       actionBar.querySelector('[data-testid="unlike"]') ||
@@ -446,10 +510,9 @@
     }
 
     const fiberInfo = readFiberInfo(article, actionBar);
-    const meta = getTweetMeta(article, fiberInfo.tweetMeta);
+    const meta = getTweetMeta(article, fiberInfo.tweetMeta, fiberInfo.relayId);
     if (!meta) return;
 
-    // Never duplicate when focal tweet or X's native analytics button is already rendered
     if (isFocalTweetOnDetailPage(article, meta.tweetId, fiberInfo.isFocal)) {
       if (existingSlot) existingSlot.remove();
       return;
@@ -461,16 +524,21 @@
       return;
     }
 
-    // Gather count from all 4 local zero-request sources:
-    // 1. React Fiber / liveCounts
-    // 2. Passive GraphQL cache
-    // 3. Action bar aria-label (present in DOM on redesigned X and some classic cards)
-    // 4. __INITIAL_STATE__ seed
+    // Gather view count from all 5 local zero-request sources:
+    // 1. Live Relay Store (x-web / Base UI: client:VHdlZXQ6...:views.count)
+    // 2. Classic React Fiber / liveCounts
+    // 3. Passive GraphQL cache (fetch / XHR)
+    // 4. Action bar aria-label
+    // 5. __INITIAL_STATE__ seed
+    const relaySource = getRelaySource(article);
+    const relayCount = relaySource
+      ? core.extractViewCountFromRelayStore(relaySource, fiberInfo.relayId, meta.tweetId)
+      : null;
     const ariaCount = core.parseViewsFromAriaLabel(actionBar.getAttribute("aria-label") || "");
     const fiberCount = fiberInfo.count;
     const cachedCount = viewCountCache.get(meta.tweetId);
 
-    const candidates = [fiberCount, cachedCount, ariaCount].filter(
+    const candidates = [relayCount, fiberCount, cachedCount, ariaCount].filter(
       (n) => typeof n === "number" && Number.isFinite(n)
     );
     if (candidates.length === 0) return;
@@ -574,7 +642,6 @@
     observer.observe(document.body, { childList: true, subtree: true });
     scheduleScan();
 
-    // Lightweight periodic refresh for live count updates and delayed SPA hydration
     window.setInterval(() => {
       if (currentSettings.enabled && document.visibilityState === "visible") {
         scheduleScan();
@@ -582,7 +649,6 @@
     }, 2500);
   }
 
-  // Install passive network observer immediately at document_start
   installNetworkObserver();
 
   if (document.readyState === "loading") {

@@ -243,3 +243,74 @@ test("extractViewsFromPayload handles circular references and enforces LRU maxEn
   assert.equal(cache.get("556"), 200);
   assert.equal(cache.get("557"), 300);
 });
+
+test("encodeRelayTweetId and decodeRelayTweetId round-trip X Relay tweet IDs", () => {
+  const relayId = core.encodeRelayTweetId("2137074618808807896");
+  assert.equal(relayId, "VHdlZXQ6MjEzNzA3NDYxODgwODgwNzg5Ng==");
+  assert.equal(core.decodeRelayTweetId(relayId), "2137074618808807896");
+  assert.equal(core.decodeRelayTweetId("invalid"), null);
+});
+
+test("extractViewCountFromRelayStore reads ViewCountInfo and resolves Relay reposts", () => {
+  const records = new Map([
+    [
+      "VHdlZXQ6MjEzNzA3NDYxODgwODgwNzg5Ng==",
+      {
+        __id: "VHdlZXQ6MjEzNzA3NDYxODgwODgwNzg5Ng==",
+        __typename: "Tweet",
+        rest_id: "2137074618808807896",
+        views: { __ref: "client:VHdlZXQ6MjEzNzA3NDYxODgwODgwNzg5Ng==:views" },
+      },
+    ],
+    [
+      "client:VHdlZXQ6MjEzNzA3NDYxODgwODgwNzg5Ng==:views",
+      {
+        __id: "client:VHdlZXQ6MjEzNzA3NDYxODgwODgwNzg5Ng==:views",
+        __typename: "ViewCountInfo",
+        count: "898",
+      },
+    ],
+    [
+      "VHdlZXQ6OTk5",
+      {
+        __id: "VHdlZXQ6OTk5",
+        __typename: "Tweet",
+        rest_id: "999",
+        legacy: { __ref: "client:VHdlZXQ6OTk5:legacy" },
+      },
+    ],
+    [
+      "client:VHdlZXQ6OTk5:legacy",
+      {
+        retweeted_status_result: { __ref: "client:rt:result" },
+      },
+    ],
+    [
+      "client:rt:result",
+      {
+        result: { __ref: "VHdlZXQ6MjEzNzA3NDYxODgwODgwNzg5Ng==" },
+      },
+    ],
+  ]);
+
+  const fakeRelaySource = { get: (id) => records.get(id) };
+
+  // Direct lookup via Relay __id
+  assert.equal(
+    core.extractViewCountFromRelayStore(fakeRelaySource, "VHdlZXQ6MjEzNzA3NDYxODgwODgwNzg5Ng==", null),
+    898
+  );
+
+  // Lookup synthesized from numeric tweetId
+  assert.equal(
+    core.extractViewCountFromRelayStore(fakeRelaySource, null, "2137074618808807896"),
+    898
+  );
+
+  // Repost resolves through legacy.retweeted_status_result to original tweet's ViewCountInfo
+  assert.equal(core.extractViewCountFromRelayStore(fakeRelaySource, "VHdlZXQ6OTk5", "999"), 898);
+
+  // Missing record returns null safely
+  assert.equal(core.extractViewCountFromRelayStore(fakeRelaySource, "VHdlZXQ6MA==", "0"), null);
+});
+
