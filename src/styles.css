@@ -1,0 +1,66 @@
+.xir-views-slot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex: 1 1 0%;
+  min-width: 0;
+}
+
+.xir-views-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  text-decoration: none;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 16px;
+  transition: color 0.15s ease;
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+}
+
+.xir-views-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.25em;
+  height: 1.25em;
+}
+
+.xir-views-hover-bg {
+  position: absolute;
+  inset: -8px;
+  border-radius: 9999px;
+  background-color: transparent;
+  transition: background-color 0.15s ease;
+  pointer-events: none;
+}
+
+.xir-views-icon {
+  width: 18.75px;
+  height: 18.75px;
+  fill: currentColor;
+  position: relative;
+  z-index: 1;
+}
+
+.xir-views-count {
+  padding-left: 4px;
+  padding-right: 4px;
+  font-size: 13px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.xir-views-link:hover,
+.xir-views-link:focus-visible {
+  color: rgb(29, 155, 240) !important;
+}
+
+.xir-views-link:hover .xir-views-hover-bg,
+.xir-views-link:focus-visible .xir-views-hover-bg {
+  background-color: rgba(29, 155, 240, 0.1);
+}

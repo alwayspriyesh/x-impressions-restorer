@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>X Impressions Restorer</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="header">
+        <div class="brand">
+          <span class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+              <path d="M8.75 21V3h2v18h-2zM18 21V8.5h2V21h-2zM4 21l.004-10h2L6 21H4zm9.248 0v-7h2v7h-2z" />
+            </svg>
+          </span>
+          <div>
+            <h1 class="title">X Impressions Restorer</h1>
+            <p class="subtitle">Native timeline view counts</p>
+          </div>
+        </div>
+        <label class="switch" title="Enable or disable extension">
+          <input id="enabled-toggle" type="checkbox" checked />
+          <span class="slider"></span>
+        </label>
+      </header>
+
+      <section class="section" id="controls-section">
+        <div class="section-label">Display Mode</div>
+        <div class="mode-list" role="radiogroup" aria-label="Display mode">
+          <label class="mode-card" data-mode="classic">
+            <input type="radio" name="mode" value="classic" checked />
+            <div class="mode-content">
+              <div class="mode-title">Classic Native</div>
+              <div class="mode-desc">Restores X's original action bar; moves Grok to the post header.</div>
+            </div>
+          </label>
+          <label class="mode-card" data-mode="alongside">
+            <input type="radio" name="mode" value="alongside" />
+            <div class="mode-content">
+              <div class="mode-title">Alongside Grok</div>
+              <div class="mode-desc">Shows Views right after Like while keeping the bottom Grok button.</div>
+            </div>
+          </label>
+        </div>
+
+        <div class="section-label spaced">Number Format <span class="hint-tag">Injected / Fallback</span></div>
+        <div class="segmented" role="radiogroup" aria-label="Number format">
+          <label class="seg-option">
+            <input type="radio" name="numberFormat" value="compact" checked />
+            <span>Compact (12.4K)</span>
+          </label>
+          <label class="seg-option">
+            <input type="radio" name="numberFormat" value="exact" />
+            <span>Exact (12,430)</span>
+          </label>
+        </div>
+      </section>
+
+      <div id="reload-banner" class="reload-banner" hidden>
+        <span>Refresh open <strong>x.com</strong> tabs to apply layout mode.</span>
+      </div>
+
+      <footer class="footer">
+        <span>Zero extra API requests · Local data only</span>
+        <span class="version">v1.0.0</span>
+      </footer>
+    </main>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
