@@ -32,17 +32,26 @@ test("isXApiUrl matches both x.com/i/api and api.x.com/graphql endpoints", () =>
   assert.equal(core.isXApiUrl(""), false);
 });
 
-test("parseStatusUrl handles relative and absolute X/Twitter status links", () => {
+test("parseStatusUrl handles relative, absolute, and media-subpath X status links", () => {
   assert.deepEqual(core.parseStatusUrl("/elonmusk/status/2137009519335182585"), {
     handle: "elonmusk",
     tweetId: "2137009519335182585",
+    subpath: null,
     analyticsPath: "/elonmusk/status/2137009519335182585/analytics",
   });
 
   assert.deepEqual(core.parseStatusUrl("https://x.com/jack/status/20?s=20"), {
     handle: "jack",
     tweetId: "20",
+    subpath: null,
     analyticsPath: "/jack/status/20/analytics",
+  });
+
+  assert.deepEqual(core.parseStatusUrl("/SpaceX/status/2135109818964717922/video/1"), {
+    handle: "SpaceX",
+    tweetId: "2135109818964717922",
+    subpath: "video",
+    analyticsPath: "/SpaceX/status/2135109818964717922/analytics",
   });
 
   assert.equal(core.parseStatusUrl("/home"), null);
@@ -244,15 +253,23 @@ test("extractViewsFromPayload handles circular references and enforces LRU maxEn
   assert.equal(cache.get("557"), 300);
 });
 
-test("encodeRelayTweetId and decodeRelayTweetId round-trip X Relay tweet IDs", () => {
+test("encodeRelayTweetId and decodeRelayTweetId round-trip X Relay tweet and TweetResults IDs", () => {
   const relayId = core.encodeRelayTweetId("2137074618808807896");
   assert.equal(relayId, "VHdlZXQ6MjEzNzA3NDYxODgwODgwNzg5Ng==");
   assert.equal(core.decodeRelayTweetId(relayId), "2137074618808807896");
+  assert.equal(core.decodeRelayTweetId("TweetResults:2137074618808807896"), "2137074618808807896");
   assert.equal(core.decodeRelayTweetId("invalid"), null);
 });
 
-test("extractViewCountFromRelayStore reads ViewCountInfo and resolves Relay reposts", () => {
+test("extractViewCountFromRelayStore reads ViewCountInfo, TweetResults wrappers, and Relay reposts", () => {
   const records = new Map([
+    [
+      "TweetResults:2137074618808807896",
+      {
+        __id: "TweetResults:2137074618808807896",
+        result: { __ref: "VHdlZXQ6MjEzNzA3NDYxODgwODgwNzg5Ng==" },
+      },
+    ],
     [
       "VHdlZXQ6MjEzNzA3NDYxODgwODgwNzg5Ng==",
       {
@@ -291,6 +308,15 @@ test("extractViewCountFromRelayStore reads ViewCountInfo and resolves Relay repo
         result: { __ref: "VHdlZXQ6MjEzNzA3NDYxODgwODgwNzg5Ng==" },
       },
     ],
+    [
+      "VHdlZXQ6ODg4",
+      {
+        __id: "VHdlZXQ6ODg4",
+        __typename: "Tweet",
+        rest_id: "888",
+        reposted_tweet_results: { __ref: "TweetResults:2137074618808807896" },
+      },
+    ],
   ]);
 
   const fakeRelaySource = { get: (id) => records.get(id) };
@@ -298,6 +324,12 @@ test("extractViewCountFromRelayStore reads ViewCountInfo and resolves Relay repo
   // Direct lookup via Relay __id
   assert.equal(
     core.extractViewCountFromRelayStore(fakeRelaySource, "VHdlZXQ6MjEzNzA3NDYxODgwODgwNzg5Ng==", null),
+    898
+  );
+
+  // Lookup via TweetResults wrapper ID
+  assert.equal(
+    core.extractViewCountFromRelayStore(fakeRelaySource, "TweetResults:2137074618808807896", null),
     898
   );
 
@@ -309,6 +341,9 @@ test("extractViewCountFromRelayStore reads ViewCountInfo and resolves Relay repo
 
   // Repost resolves through legacy.retweeted_status_result to original tweet's ViewCountInfo
   assert.equal(core.extractViewCountFromRelayStore(fakeRelaySource, "VHdlZXQ6OTk5", "999"), 898);
+
+  // Repost resolves through reposted_tweet_results -> TweetResults -> Tweet
+  assert.equal(core.extractViewCountFromRelayStore(fakeRelaySource, "VHdlZXQ6ODg4", "888"), 898);
 
   // Missing record returns null safely
   assert.equal(core.extractViewCountFromRelayStore(fakeRelaySource, "VHdlZXQ6MA==", "0"), null);

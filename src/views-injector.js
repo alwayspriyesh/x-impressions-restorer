@@ -9,6 +9,18 @@
   const COUNT_ATTR = "data-xir-count";
   const TWEET_ID_ATTR = "data-xir-tweet-id";
 
+  // Strict selector matching real post engagement controls (never video seek sliders, polls, or media groups)
+  const ENGAGEMENT_CONTROL_SELECTOR = [
+    '[data-testid="reply"]',
+    '[data-testid="retweet"]',
+    '[data-testid="unretweet"]',
+    '[data-testid="like"]',
+    '[data-testid="unlike"]',
+    '[data-engagement-action="reply"]',
+    '[data-engagement-action="retweet"]',
+    '[data-engagement-action="like"]',
+  ].join(", ");
+
   // X's official 24x24 bar-chart analytics SVG path
   const ANALYTICS_SVG_PATH =
     "M8.75 21V3h2v18h-2zM18 21V8.5h2V21h-2zM4 21l.004-10h2L6 21H4zm9.248 0v-7h2v7h-2z";
@@ -22,9 +34,12 @@
   const stats = {
     frontend: "unknown",
     hasRelayStore: false,
-    articlesFound: 0,
+    barsFound: 0,
     nativeCount: 0,
     injectedCount: 0,
+    skippedNoMeta: 0,
+    skippedNoCount: 0,
+    skippedFocal: 0,
     lastScanAt: 0,
   };
 
@@ -122,7 +137,7 @@
   function findRelayEnvFromFiber(startFiber) {
     let f = startFiber;
     let steps = 0;
-    while (f && steps < 400) {
+    while (f && steps < 450) {
       const p = f.memoizedProps;
       if (p && typeof p === "object") {
         const v = p.value;
@@ -147,9 +162,9 @@
     return null;
   }
 
-  function getRelaySource(article) {
-    if (!cachedRelayEnv) {
-      const fiber = getReactFiber(article);
+  function getRelaySource(node) {
+    if (!cachedRelayEnv && node) {
+      const fiber = getReactFiber(node);
       if (fiber) {
         cachedRelayEnv = findRelayEnvFromFiber(fiber);
       }
@@ -185,8 +200,20 @@
       if (live !== null) count = live;
     }
 
+    // Prefer direct tweet Relay fragment ref, falling back to tweetResults wrapper
     if (props.tweet && typeof props.tweet === "object" && typeof props.tweet.__id === "string") {
       relayId = props.tweet.__id;
+    } else if (
+      props.tweetResults &&
+      typeof props.tweetResults === "object" &&
+      typeof props.tweetResults.__id === "string"
+    ) {
+      relayId = props.tweetResults.__id;
+    }
+
+    if (!tweetMeta && typeof props.itemID === "string") {
+      const parsedItem = core.parseStatusUrl(props.itemID);
+      if (parsedItem) tweetMeta = parsedItem;
     }
 
     const candidates = [props.tweet, props.post, props.tweetResult, props.data, props.item];
@@ -214,6 +241,7 @@
           tweetMeta = {
             handle: String(screenName),
             tweetId: String(id),
+            subpath: null,
             analyticsPath: `/${screenName}/status/${id}/analytics`,
           };
         }
@@ -230,8 +258,8 @@
     return { count, isFocal, tweetMeta, relayId };
   }
 
-  function readFiberInfo(article, actionBar) {
-    const startNodes = [actionBar, article];
+  function readFiberInfo(actionBar, postContainer) {
+    const startNodes = postContainer && postContainer !== actionBar ? [actionBar, postContainer] : [actionBar];
     let bestCount = null;
     let isFocal = false;
     let tweetMeta = null;
@@ -240,7 +268,7 @@
     for (let s = 0; s < startNodes.length; s++) {
       let fiber = getReactFiber(startNodes[s]);
       let steps = 0;
-      while (fiber && steps < 45) {
+      while (fiber && steps < 50) {
         const p1 = extractFromProps(fiber.memoizedProps);
         if (p1.isFocal) isFocal = true;
         if (p1.tweetMeta && !tweetMeta) tweetMeta = p1.tweetMeta;
@@ -249,7 +277,7 @@
           bestCount = bestCount !== null ? Math.max(bestCount, p1.count) : p1.count;
         }
 
-        if (bestCount === null || !relayId) {
+        if (bestCount === null || !relayId || !tweetMeta) {
           const p2 = extractFromProps(fiber.pendingProps);
           if (p2.isFocal) isFocal = true;
           if (p2.tweetMeta && !tweetMeta) tweetMeta = p2.tweetMeta;
@@ -265,92 +293,177 @@
     return { count: bestCount, isFocal, tweetMeta, relayId };
   }
 
-  // --- 3. Dual-Frontend DOM Inspection (Classic + Relay Base UI/Tailwind) ---
+  // --- 3. Universal Engagement Bar Discovery (Classic + Base UI + Modals/Videos) ---
 
-  function findTweetArticles() {
-    const classic = document.querySelectorAll('article[data-testid="tweet"]');
-    if (classic.length > 0) {
-      stats.frontend = "classic";
-      return Array.from(classic);
-    }
-
-    const allArticles = document.querySelectorAll("article");
-    const matched = [];
-    for (let i = 0; i < allArticles.length; i++) {
-      const article = allArticles[i];
-      if (findOwnActionBar(article)) {
-        matched.push(article);
-      }
-    }
-    if (matched.length > 0) {
-      stats.frontend = "base-ui";
-    }
-    return matched;
+  function isElementVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 4 || rect.height <= 4) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== "none" && style.visibility !== "hidden" && parseFloat(style.opacity) > 0;
   }
 
-  function findOwnActionBar(article) {
-    const groups = article.querySelectorAll('[role="group"]');
-    for (let i = 0; i < groups.length; i++) {
-      const g = groups[i];
-      if (g.closest("article") !== article) continue;
-      if (
-        g.querySelector('[data-testid="like"], [data-testid="unlike"], [data-testid="reply"], [data-engagement-action]') ||
-        g.hasAttribute("aria-label")
-      ) {
-        return g;
-      }
-    }
-    return null;
-  }
-
-  function getTweetMeta(article, fiberMeta, relayId) {
-    const times = article.querySelectorAll("time");
-    for (let i = 0; i < times.length; i++) {
-      if (times[i].closest("article") !== article) continue;
-      const link = times[i].closest('a[href*="/status/"]');
-      if (link) {
-        const parsed = core.parseStatusUrl(link.getAttribute("href") || "");
-        if (parsed) return parsed;
-      }
-    }
-
-    const links = article.querySelectorAll('a[href*="/status/"]');
-    for (let i = 0; i < links.length; i++) {
-      if (links[i].closest("article") !== article) continue;
-      const parsed = core.parseStatusUrl(links[i].getAttribute("href") || "");
-      if (parsed) return parsed;
-    }
-
-    if (fiberMeta) return fiberMeta;
-
-    // Fallback: decode numeric tweet ID directly from Relay __id ("VHdlZXQ6...")
-    const decodedId = core.decodeRelayTweetId(relayId);
-    if (decodedId) {
-      return {
-        handle: "i",
-        tweetId: decodedId,
-        analyticsPath: `/i/status/${decodedId}/analytics`,
-      };
-    }
-
-    return null;
-  }
-
-  function isFocalTweetOnDetailPage(article, tweetId, fiberIsFocal) {
-    if (fiberIsFocal) return true;
-    if (!tweetId) return false;
-
-    const pathMatch = window.location.pathname.match(/\/status\/(\d+)/);
-    if (!pathMatch || pathMatch[1] !== tweetId) return false;
-
-    const analyticsLinks = article.querySelectorAll(`a[href*="/status/${tweetId}/analytics"]`);
-    for (let i = 0; i < analyticsLinks.length; i++) {
-      if (!analyticsLinks[i].closest(`[${INJECTED_ATTR}]`) && !analyticsLinks[i].closest('[role="group"]')) {
+  function isEngagementActionBar(groupEl) {
+    if (!groupEl) return false;
+    // Must directly host real engagement controls (excludes video Seek sliders, polls, media grids)
+    const controls = groupEl.querySelectorAll(ENGAGEMENT_CONTROL_SELECTOR);
+    for (let i = 0; i < controls.length; i++) {
+      if (controls[i].closest('[role="group"]') === groupEl) {
         return true;
       }
     }
+    return false;
+  }
 
-    return Boolean(article.querySelector('a[href$="/likes"], a[href$="/retweets"], a[href$="/quotes"]'));
+  function findAllEngagementBars() {
+    const allGroups = document.querySelectorAll('[role="group"]');
+    const bars = [];
+    let sawBaseUI = false;
+    let sawClassic = false;
+
+    for (let i = 0; i < allGroups.length; i++) {
+      const g = allGroups[i];
+      if (!isEngagementActionBar(g)) continue;
+      bars.push(g);
+      if (g.querySelector("[data-engagement-action]")) sawBaseUI = true;
+      if (g.querySelector('[data-testid="like"], [data-testid="unlike"], [data-testid="reply"]')) {
+        sawClassic = true;
+      }
+    }
+
+    if (sawBaseUI) {
+      stats.frontend = "base-ui";
+    } else if (sawClassic) {
+      stats.frontend = "classic";
+    }
+
+    return bars;
+  }
+
+  function getPostContainer(actionBar) {
+    return (
+      actionBar.closest("article") ||
+      actionBar.closest('[role="article"]') ||
+      actionBar.closest('[data-href*="/status/"]') ||
+      actionBar.closest('[role="dialog"]') ||
+      actionBar.parentElement
+    );
+  }
+
+  function getTweetMeta(postContainer, fiberInfo) {
+    const article = postContainer && postContainer.tagName === "ARTICLE" ? postContainer : null;
+
+    if (postContainer) {
+      // 1. Base UI exact timestamp permalink: <a id="...-time" href="/handle/status/id">
+      const timeLinks = postContainer.querySelectorAll('a[id$="-time"][href*="/status/"]');
+      for (let i = 0; i < timeLinks.length; i++) {
+        if (article && timeLinks[i].closest("article") !== article) continue;
+        const parsed = core.parseStatusUrl(timeLinks[i].getAttribute("href") || "");
+        if (parsed && !parsed.subpath) return parsed;
+      }
+
+      // 2. Base UI post wrapper data-href (always the post's own status URL, never a quote or video link)
+      const dataHrefHost = postContainer.closest('[data-href*="/status/"]');
+      if (dataHrefHost) {
+        const parsed = core.parseStatusUrl(dataHrefHost.getAttribute("data-href") || "");
+        if (parsed) return parsed;
+      }
+
+      // 3. Base UI hidden sibling permalink preceding <article>
+      if (article && article.parentElement) {
+        const siblingLink = article.parentElement.querySelector(':scope > a[aria-hidden="true"][href*="/status/"]');
+        if (siblingLink) {
+          const parsed = core.parseStatusUrl(siblingLink.getAttribute("href") || "");
+          if (parsed) return parsed;
+        }
+      }
+
+      // 4. Classic X <time> inside permalink anchor
+      const times = postContainer.querySelectorAll("time");
+      for (let i = 0; i < times.length; i++) {
+        if (article && times[i].closest("article") !== article) continue;
+        const link = times[i].closest('a[href*="/status/"]');
+        if (link) {
+          const parsed = core.parseStatusUrl(link.getAttribute("href") || "");
+          if (parsed) return parsed;
+        }
+      }
+    }
+
+    // 5. Authoritative React Fiber / Relay metadata
+    if (fiberInfo.tweetMeta) return fiberInfo.tweetMeta;
+
+    // 6. Relay __id decoded ("VHdlZXQ6..." or "TweetResults:...")
+    const decodedRelayId = core.decodeRelayTweetId(fiberInfo.relayId);
+    if (decodedRelayId) {
+      return {
+        handle: "i",
+        tweetId: decodedRelayId,
+        subpath: null,
+        analyticsPath: `/i/status/${decodedRelayId}/analytics`,
+      };
+    }
+
+    // 7. Non-media, non-quoted status link inside the post container
+    if (postContainer) {
+      let mediaFallback = null;
+      const links = postContainer.querySelectorAll('a[href*="/status/"]');
+      for (let i = 0; i < links.length; i++) {
+        const link = links[i];
+        if (article && link.closest("article") !== article) continue;
+        if (link.closest(".embedded-tweet")) continue;
+        const parsed = core.parseStatusUrl(link.getAttribute("href") || "");
+        if (!parsed) continue;
+        if (!parsed.subpath) return parsed;
+        if (!mediaFallback) mediaFallback = parsed;
+      }
+      if (mediaFallback) return mediaFallback;
+    }
+
+    // 8. Standalone modal/lightbox on a /status/<id>/photo|video URL
+    const pathMeta = core.parseStatusUrl(window.location.pathname);
+    if (pathMeta && postContainer && postContainer.closest('[role="dialog"]')) {
+      return pathMeta;
+    }
+
+    return null;
+  }
+
+  function hasVisibleFocalViewsOutsideBar(postContainer, actionBar, tweetId) {
+    if (!postContainer || !tweetId) return false;
+    // Never treat photo/video lightbox dialogs as having an inline focal views line
+    if (actionBar.closest('[role="dialog"]')) return false;
+
+    const pathMeta = core.parseStatusUrl(window.location.pathname);
+    if (!pathMeta || pathMeta.tweetId !== tweetId || pathMeta.subpath === "photo" || pathMeta.subpath === "video") {
+      return false;
+    }
+
+    // Check if the focal post already displays visible views/analytics outside the action bar
+    const analyticsLinks = postContainer.querySelectorAll(`a[href*="/status/${tweetId}/analytics"]`);
+    for (let i = 0; i < analyticsLinks.length; i++) {
+      const link = analyticsLinks[i];
+      if (link.closest(`[${INJECTED_ATTR}]`) || link.closest('[role="group"]')) continue;
+      if (isElementVisible(link)) return true;
+    }
+
+    // Classic/Base UI focal detail metadata line (e.g., "10:15 AM · Dec 27, 2026 · 898 Views")
+    const hasDetailMetricLinks = Boolean(
+      postContainer.querySelector('a[href$="/likes"], a[href$="/retweets"], a[href$="/quotes"]')
+    );
+    if (hasDetailMetricLinks) {
+      const spans = postContainer.querySelectorAll("span, a");
+      for (let i = 0; i < spans.length; i++) {
+        const el = spans[i];
+        if (el.closest('[role="group"]') || el.closest(`[${INJECTED_ATTR}]`)) continue;
+        const txt = (el.textContent || "").trim();
+        if (txt.length > 0 && txt.length < 32 && /\bviews?\b/i.test(txt) && isElementVisible(el)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
   }
 
   function hasNativeAnalyticsInActionBar(actionBar) {
@@ -358,8 +471,7 @@
     for (let i = 0; i < classicNodes.length; i++) {
       const el = classicNodes[i];
       if (el.hasAttribute(INJECTED_ATTR) || el.closest(`[${INJECTED_ATTR}]`)) continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 || rect.height > 0) return true;
+      if (isElementVisible(el)) return true;
     }
 
     const buttons = actionBar.querySelectorAll("button, a");
@@ -368,24 +480,29 @@
       if (el.hasAttribute(INJECTED_ATTR) || el.closest(`[${INJECTED_ATTR}]`)) continue;
       const aria = (el.getAttribute("aria-label") || "").toLowerCase();
       const hasBarIcon = Boolean(el.querySelector('use[href="#icon-bar-chart"]'));
-      if (hasBarIcon || (aria.includes("view") && aria.includes("analytic"))) {
-        const rect = el.getBoundingClientRect();
-        if (rect.width > 0 || rect.height > 0) return true;
+      if ((hasBarIcon || (aria.includes("view") && aria.includes("analytic"))) && isElementVisible(el)) {
+        return true;
       }
     }
 
     return false;
   }
 
-  function detectActionColor(actionBar) {
+  function detectActionStyle(actionBar) {
     const sampleBtn =
       actionBar.querySelector('[data-testid="reply"]') ||
       actionBar.querySelector('[data-testid="like"]') ||
       actionBar.querySelector('[data-engagement-action="reply"] button') ||
       actionBar.querySelector('[data-engagement-action="like"] button') ||
       actionBar.querySelector("button");
-    if (!sampleBtn) return "rgb(113, 118, 123)";
-    return window.getComputedStyle(sampleBtn).color || "rgb(113, 118, 123)";
+    if (!sampleBtn) {
+      return { color: "rgb(113, 118, 123)", fontSize: "13px" };
+    }
+    const computed = window.getComputedStyle(sampleBtn);
+    return {
+      color: computed.color || "rgb(113, 118, 123)",
+      fontSize: computed.fontSize || "13px",
+    };
   }
 
   function getPageLocale() {
@@ -396,7 +513,7 @@
     const locale = getPageLocale();
     const displayText = core.formatViewCount(count, currentSettings.numberFormat, locale);
     const exactText = core.formatExactCount(count, locale);
-    const inheritedColor = detectActionColor(actionBar);
+    const actionStyle = detectActionStyle(actionBar);
     const isBaseUI = Boolean(actionBar.querySelector("[data-engagement-action]"));
 
     const wrapper = document.createElement("div");
@@ -411,7 +528,7 @@
     link.setAttribute("role", "link");
     link.setAttribute("aria-label", `${exactText} views. View post analytics`);
     link.setAttribute("title", `${exactText} views`);
-    link.style.color = inheritedColor;
+    link.style.color = actionStyle.color;
 
     link.addEventListener("click", (event) => {
       event.stopPropagation();
@@ -453,6 +570,7 @@
     const locale = getPageLocale();
     const displayText = core.formatViewCount(count, currentSettings.numberFormat, locale);
     const exactText = core.formatExactCount(count, locale);
+    const actionStyle = detectActionStyle(actionBar);
 
     slot.setAttribute(COUNT_ATTR, String(count));
     slot.setAttribute(TWEET_ID_ATTR, meta.tweetId);
@@ -462,7 +580,7 @@
       link.href = meta.analyticsPath;
       link.setAttribute("aria-label", `${exactText} views. View post analytics`);
       link.setAttribute("title", `${exactText} views`);
-      link.style.color = detectActionColor(actionBar);
+      link.style.color = actionStyle.color;
     }
 
     const countSpan = slot.querySelector(".xir-views-count");
@@ -498,10 +616,7 @@
     }
   }
 
-  function processArticle(article) {
-    const actionBar = findOwnActionBar(article);
-    if (!actionBar) return;
-
+  function processActionBar(actionBar) {
     const existingSlot = actionBar.querySelector(`[${INJECTED_ATTR}]`);
 
     if (!currentSettings.enabled) {
@@ -509,12 +624,11 @@
       return;
     }
 
-    const fiberInfo = readFiberInfo(article, actionBar);
-    const meta = getTweetMeta(article, fiberInfo.tweetMeta, fiberInfo.relayId);
-    if (!meta) return;
-
-    if (isFocalTweetOnDetailPage(article, meta.tweetId, fiberInfo.isFocal)) {
-      if (existingSlot) existingSlot.remove();
+    const postContainer = getPostContainer(actionBar);
+    const fiberInfo = readFiberInfo(actionBar, postContainer);
+    const meta = getTweetMeta(postContainer, fiberInfo);
+    if (!meta) {
+      stats.skippedNoMeta++;
       return;
     }
 
@@ -524,13 +638,19 @@
       return;
     }
 
-    // Gather view count from all 5 local zero-request sources:
+    if (hasVisibleFocalViewsOutsideBar(postContainer, actionBar, meta.tweetId)) {
+      stats.skippedFocal++;
+      if (existingSlot) existingSlot.remove();
+      return;
+    }
+
+    // Gather view count from all local zero-request sources:
     // 1. Live Relay Store (x-web / Base UI: client:VHdlZXQ6...:views.count)
     // 2. Classic React Fiber / liveCounts
     // 3. Passive GraphQL cache (fetch / XHR)
     // 4. Action bar aria-label
     // 5. __INITIAL_STATE__ seed
-    const relaySource = getRelaySource(article);
+    const relaySource = getRelaySource(actionBar) || getRelaySource(postContainer);
     const relayCount = relaySource
       ? core.extractViewCountFromRelayStore(relaySource, fiberInfo.relayId, meta.tweetId)
       : null;
@@ -541,7 +661,10 @@
     const candidates = [relayCount, fiberCount, cachedCount, ariaCount].filter(
       (n) => typeof n === "number" && Number.isFinite(n)
     );
-    if (candidates.length === 0) return;
+    if (candidates.length === 0) {
+      stats.skippedNoCount++;
+      return;
+    }
 
     const viewCount = Math.max(...candidates);
     core.setCacheEntry(viewCountCache, meta.tweetId, viewCount, MAX_CACHE_ENTRIES);
@@ -557,9 +680,12 @@
 
   function scanTimeline() {
     rafScheduled = false;
-    stats.articlesFound = 0;
+    stats.barsFound = 0;
     stats.nativeCount = 0;
     stats.injectedCount = 0;
+    stats.skippedNoMeta = 0;
+    stats.skippedNoCount = 0;
+    stats.skippedFocal = 0;
     stats.lastScanAt = Date.now();
 
     if (!currentSettings.enabled) {
@@ -567,14 +693,14 @@
       return;
     }
 
-    const articles = findTweetArticles();
-    stats.articlesFound = articles.length;
+    const bars = findAllEngagementBars();
+    stats.barsFound = bars.length;
 
-    for (let i = 0; i < articles.length; i++) {
+    for (let i = 0; i < bars.length; i++) {
       try {
-        processArticle(articles[i]);
+        processActionBar(bars[i]);
       } catch {
-        // Isolate errors per tweet card
+        // Isolate errors per action bar
       }
     }
   }
@@ -632,7 +758,7 @@
     observer = new MutationObserver((mutations) => {
       if (!currentSettings.enabled) return;
       for (let i = 0; i < mutations.length; i++) {
-        if (mutations[i].addedNodes.length > 0) {
+        if (mutations[i].addedNodes.length > 0 || mutations[i].removedNodes.length > 0) {
           scheduleScan();
           break;
         }
@@ -640,13 +766,14 @@
     });
 
     observer.observe(document.body, { childList: true, subtree: true });
+    window.addEventListener("scroll", scheduleScan, { passive: true });
     scheduleScan();
 
     window.setInterval(() => {
       if (currentSettings.enabled && document.visibilityState === "visible") {
         scheduleScan();
       }
-    }, 2500);
+    }, 2000);
   }
 
   installNetworkObserver();

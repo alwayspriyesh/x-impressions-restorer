@@ -52,6 +52,11 @@
 
   function decodeRelayTweetId(relayId) {
     if (typeof relayId !== "string" || !relayId) return null;
+
+    // Support unencoded Relay wrapper IDs such as "TweetResults:2137074618808807896" or "Tweet:..."
+    const directMatch = relayId.match(/^(?:TweetResults|Tweet):(\d+)$/);
+    if (directMatch) return directMatch[1];
+
     try {
       let decoded = "";
       if (typeof root.atob === "function") {
@@ -79,11 +84,12 @@
 
   function parseStatusUrl(href) {
     if (typeof href !== "string" || !href) return null;
-    const match = href.match(/^(?:https?:\/\/[^/]+)?\/([^/?#]+)\/status\/(\d+)/);
+    const match = href.match(/^(?:https?:\/\/[^/]+)?\/([^/?#]+)\/status\/(\d+)(?:\/(photo|video|analytics|quotes|likes|retweets|history)\b)?/);
     if (!match) return null;
     return {
       handle: match[1],
       tweetId: match[2],
+      subpath: match[3] || null,
       analyticsPath: `/${match[1]}/status/${match[2]}/analytics`,
     };
   }
@@ -209,25 +215,87 @@
     return val;
   }
 
-  function extractViewCountFromRelayStore(source, relayId, tweetId, depth = 0) {
-    if (!source || typeof source.get !== "function" || depth > 4) return null;
+  function findRelayRepostTarget(source, rec, legacy) {
+    const candidateKeys = [
+      "retweeted_tweet_results",
+      "retweeted_status_result",
+      "retweeted_status_results",
+      "reposted_tweet_results",
+      "retweeted_tweet",
+      "retweeted_status",
+    ];
 
-    const lookupId = relayId || (tweetId ? encodeRelayTweetId(tweetId) : null);
-    if (!lookupId) return null;
+    const containers = [rec, legacy];
+    for (let c = 0; c < containers.length; c++) {
+      const container = containers[c];
+      if (!container || typeof container !== "object") continue;
 
-    let rec = source.get(lookupId);
-    if (!rec && tweetId && relayId) {
-      const encoded = encodeRelayTweetId(tweetId);
-      if (encoded && encoded !== relayId) {
-        rec = source.get(encoded);
+      for (let i = 0; i < candidateKeys.length; i++) {
+        const raw = container[candidateKeys[i]];
+        if (!raw) continue;
+        const resolved = resolveRelayRef(source, raw);
+        if (!resolved || typeof resolved !== "object") continue;
+        const target = resolveRelayRef(source, resolved.result) || resolved;
+        if (target && target.__id && target.__id !== rec.__id) {
+          return target;
+        }
+      }
+
+      const keys = Object.keys(container);
+      for (let i = 0; i < keys.length; i++) {
+        if (!/^(?:retweeted|reposted)_/i.test(keys[i])) continue;
+        const resolved = resolveRelayRef(source, container[keys[i]]);
+        if (!resolved || typeof resolved !== "object") continue;
+        const target = resolveRelayRef(source, resolved.result) || resolved;
+        if (target && target.__id && target.__id !== rec.__id) {
+          return target;
+        }
       }
     }
-    if (!rec || typeof rec !== "object") return null;
 
-    // Unwrap TweetWithVisibilityResults if needed
+    return null;
+  }
+
+  function extractViewCountFromRelayStore(source, relayId, tweetId, depth = 0) {
+    if (!source || typeof source.get !== "function" || depth > 5) return null;
+
+    const lookupCandidates = [];
+    if (relayId) lookupCandidates.push(relayId);
+    const decodedFromRelay = relayId ? decodeRelayTweetId(relayId) : null;
+    const numericId = tweetId || decodedFromRelay;
+    if (numericId) {
+      const encoded = encodeRelayTweetId(numericId);
+      if (encoded && !lookupCandidates.includes(encoded)) {
+        lookupCandidates.push(encoded);
+      }
+      const resultsId = `TweetResults:${numericId}`;
+      if (!lookupCandidates.includes(resultsId)) {
+        lookupCandidates.push(resultsId);
+      }
+    }
+
+    let rec = null;
+    for (let i = 0; i < lookupCandidates.length; i++) {
+      const candidate = source.get(lookupCandidates[i]);
+      if (candidate && typeof candidate === "object") {
+        rec = candidate;
+        break;
+      }
+    }
+    if (!rec) return null;
+
+    // Unwrap TweetResults / TweetWithVisibilityResults wrappers
+    if (rec.result) {
+      const innerResult = resolveRelayRef(source, rec.result);
+      if (innerResult && innerResult.__id && innerResult.__id !== rec.__id) {
+        const innerCount = extractViewCountFromRelayStore(source, innerResult.__id, null, depth + 1);
+        if (innerCount !== null) return innerCount;
+      }
+    }
+
     if (rec.__typename === "TweetWithVisibilityResults" && rec.tweet) {
       const inner = resolveRelayRef(source, rec.tweet);
-      if (inner && inner.__id) {
+      if (inner && inner.__id && inner.__id !== rec.__id) {
         const innerCount = extractViewCountFromRelayStore(source, inner.__id, null, depth + 1);
         if (innerCount !== null) return innerCount;
       }
@@ -235,18 +303,10 @@
 
     // Resolve reposts to the original tweet's impressions
     const legacy = resolveRelayRef(source, rec.legacy);
-    const rtContainer =
-      resolveRelayRef(source, rec.retweeted_tweet_results) ||
-      resolveRelayRef(source, rec.retweeted_status_result) ||
-      (legacy && resolveRelayRef(source, legacy.retweeted_status_result)) ||
-      (legacy && resolveRelayRef(source, legacy.retweeted_tweet_results));
-
-    if (rtContainer && typeof rtContainer === "object") {
-      const rtTarget = resolveRelayRef(source, rtContainer.result) || rtContainer;
-      if (rtTarget && rtTarget.__id && rtTarget.__id !== rec.__id) {
-        const rtCount = extractViewCountFromRelayStore(source, rtTarget.__id, null, depth + 1);
-        if (rtCount !== null) return rtCount;
-      }
+    const rtTarget = findRelayRepostTarget(source, rec, legacy);
+    if (rtTarget) {
+      const rtCount = extractViewCountFromRelayStore(source, rtTarget.__id, null, depth + 1);
+      if (rtCount !== null) return rtCount;
     }
 
     // Standard x-web Relay ViewCountInfo record: rec.views -> { __typename: "ViewCountInfo", count: "898" }
@@ -312,6 +372,8 @@
     const retweetCandidates = [
       unwrapped.retweeted_status,
       unwrapped.retweeted_tweet,
+      unwrapped.retweeted_tweet_results && unwrapped.retweeted_tweet_results.result,
+      unwrapped.retweeted_status_result && unwrapped.retweeted_status_result.result,
       unwrapped.legacy &&
         unwrapped.legacy.retweeted_status_result &&
         unwrapped.legacy.retweeted_status_result.result,
