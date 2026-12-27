@@ -23,6 +23,32 @@ test("normalizeSettings applies defaults and validates fields", () => {
   );
 });
 
+test("isXApiUrl matches both x.com/i/api and api.x.com/graphql endpoints", () => {
+  assert.equal(core.isXApiUrl("https://x.com/i/api/graphql/abc123/HomeTimeline"), true);
+  assert.equal(core.isXApiUrl("https://api.x.com/graphql/xyz789/UserTweets"), true);
+  assert.equal(core.isXApiUrl("https://x.com/i/api/2/timeline/home.json"), true);
+  assert.equal(core.isXApiUrl("https://api.twitter.com/graphql/abc/TweetDetail"), true);
+  assert.equal(core.isXApiUrl("https://abs.twimg.com/responsive-web/client-web/main.js"), false);
+  assert.equal(core.isXApiUrl(""), false);
+});
+
+test("parseStatusUrl handles relative and absolute X/Twitter status links", () => {
+  assert.deepEqual(core.parseStatusUrl("/elonmusk/status/2137009519335182585"), {
+    handle: "elonmusk",
+    tweetId: "2137009519335182585",
+    analyticsPath: "/elonmusk/status/2137009519335182585/analytics",
+  });
+
+  assert.deepEqual(core.parseStatusUrl("https://x.com/jack/status/20?s=20"), {
+    handle: "jack",
+    tweetId: "20",
+    analyticsPath: "/jack/status/20/analytics",
+  });
+
+  assert.equal(core.parseStatusUrl("/home"), null);
+  assert.equal(core.parseStatusUrl(""), null);
+});
+
 test("parseViewCount handles numbers, formatted strings, and invalid values", () => {
   assert.equal(core.parseViewCount(0), 0);
   assert.equal(core.parseViewCount(42819), 42819);
@@ -32,6 +58,18 @@ test("parseViewCount handles numbers, formatted strings, and invalid values", ()
   assert.equal(core.parseViewCount("abc"), null);
   assert.equal(core.parseViewCount(""), null);
   assert.equal(core.parseViewCount(null), null);
+});
+
+test("parseViewsFromAriaLabel extracts view counts from redesigned X group aria-labels", () => {
+  assert.equal(
+    core.parseViewsFromAriaLabel("4555 replies, 5854 reposts, 66665 likes, 1560 bookmarks, 5480538 views"),
+    5480538
+  );
+  assert.equal(core.parseViewsFromAriaLabel("1 reply, 1 view"), 1);
+  assert.equal(core.parseViewsFromAriaLabel("12,345 views"), 12345);
+  assert.equal(core.parseViewsFromAriaLabel("18420 次查看"), 18420);
+  assert.equal(core.parseViewsFromAriaLabel("10 replies, 50 likes"), null);
+  assert.equal(core.parseViewsFromAriaLabel(""), null);
 });
 
 test("formatViewCount formats compact and exact numbers cleanly", () => {
@@ -48,16 +86,14 @@ test("formatViewCount formats compact and exact numbers cleanly", () => {
   assert.equal(core.formatExactCount("12430", "en-US"), "12,430");
 });
 
-test("patchFeatureSwitches flips responsive_web_grok_replaces_view_count_enabled to false", () => {
+test("patchFeatureSwitches forces responsive_web_grok_replaces_view_count_enabled to false", () => {
   const state = {
     featureSwitch: {
       defaultConfig: {
         responsive_web_grok_replaces_view_count_enabled: { value: true },
       },
       user: {
-        config: {
-          responsive_web_grok_replaces_view_count_enabled: { value: true },
-        },
+        config: {},
       },
     },
   };
@@ -78,11 +114,22 @@ test("patchFeatureSwitches handles missing or malformed state safely", () => {
   assert.equal(core.patchFeatureSwitches({}), false);
 
   const stateWithoutFlag = { featureSwitch: { defaultConfig: {} } };
-  assert.equal(core.patchFeatureSwitches(stateWithoutFlag), false);
+  assert.equal(core.patchFeatureSwitches(stateWithoutFlag), true);
   assert.equal(
     stateWithoutFlag.featureSwitch.defaultConfig.responsive_web_grok_replaces_view_count_enabled.value,
     false
   );
+});
+
+test("extractTweetCount resolves React normalized retweeted_status and flat viewCount", () => {
+  assert.equal(
+    core.extractTweetCount({
+      id_str: "999",
+      retweeted_status: { id_str: "100", views: { count: "55123" } },
+    }),
+    55123
+  );
+  assert.equal(core.extractTweetCount({ id_str: "888", viewCount: 4321 }), 4321);
 });
 
 test("extractViewsFromPayload extracts standard tweets, visibility wrappers, retweets, and quotes", () => {
@@ -175,7 +222,6 @@ test("extractViewsFromPayload extracts standard tweets, visibility wrappers, ret
   assert.ok(count >= 5);
   assert.equal(cache.get("1001"), 18420);
   assert.equal(cache.get("1002"), 502);
-  // Both retweet wrapper and original tweet map to the original tweet's view count
   assert.equal(cache.get("1003"), 99000);
   assert.equal(cache.get("9001"), 99000);
   assert.equal(cache.get("1004"), 3100);

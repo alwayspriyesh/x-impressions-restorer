@@ -3,6 +3,7 @@
 
   const SETTINGS_STORAGE_KEY = "__xir_settings__";
   const BRIDGE_SOURCE = "x-impressions-restorer-bridge";
+  const PAGE_SOURCE = "x-impressions-restorer-page";
   const FLAG_KEY = "responsive_web_grok_replaces_view_count_enabled";
 
   const DEFAULT_SETTINGS = Object.freeze({
@@ -33,16 +34,59 @@
     }
   }
 
+  function isXApiUrl(url) {
+    if (typeof url !== "string" || !url) return false;
+    const lower = url.toLowerCase();
+    return (
+      lower.includes("graphql") ||
+      lower.includes("/i/api/") ||
+      lower.includes("api.x.com/") ||
+      lower.includes("api.twitter.com/")
+    );
+  }
+
+  function parseStatusUrl(href) {
+    if (typeof href !== "string" || !href) return null;
+    const match = href.match(/^(?:https?:\/\/[^/]+)?\/([^/?#]+)\/status\/(\d+)/);
+    if (!match) return null;
+    return {
+      handle: match[1],
+      tweetId: match[2],
+      analyticsPath: `/${match[1]}/status/${match[2]}/analytics`,
+    };
+  }
+
   function parseViewCount(raw) {
     if (raw === null || raw === undefined || raw === "") return null;
     if (typeof raw === "number") {
       return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : null;
     }
     if (typeof raw === "string") {
-      const cleaned = raw.trim().replace(/,/g, "");
+      const cleaned = raw.trim().replace(/[,\s\u00A0]/g, "");
       if (!/^\d+$/.test(cleaned)) return null;
       const num = Number(cleaned);
       return Number.isSafeInteger(num) && num >= 0 ? num : null;
+    }
+    return null;
+  }
+
+  function parseViewsFromAriaLabel(label) {
+    if (typeof label !== "string" || !label) return null;
+
+    // Matches e.g. "4555 replies, 5854 reposts, 66665 likes, 1560 bookmarks, 5480538 views"
+    // as well as common localized view labels.
+    const patterns = [
+      /(\d[\d,.\s\u00A0]*)\s*views?\b/i,
+      /(\d[\d,.\s\u00A0]*)\s*(?:次查看|次觀看|次浏览|件の表示|조회|vues?|Aufrufe?|visualizaciones?|visualizações?|visualizzazioni|просмотр)/i,
+    ];
+
+    for (let i = 0; i < patterns.length; i++) {
+      const match = label.match(patterns[i]);
+      if (match) {
+        const digitsOnly = match[1].replace(/[,\s\u00A0.]/g, "");
+        const parsed = parseViewCount(digitsOnly);
+        if (parsed !== null) return parsed;
+      }
     }
     return null;
   }
@@ -65,7 +109,6 @@
     }
 
     const lang = (locale || "en-US").toLowerCase();
-    // Use Intl compact formatting for CJK locales where X displays 万/億/만
     if (lang.startsWith("zh") || lang.startsWith("ja") || lang.startsWith("ko")) {
       try {
         return new Intl.NumberFormat(locale, {
@@ -73,11 +116,10 @@
           maximumFractionDigits: 1,
         }).format(num);
       } catch {
-        // Fall through to standard K/M/B formatter
+        // Fall through to K/M/B formatter
       }
     }
 
-    // Match X's clean English-style compact notation (1.2K, 14.5K, 1.2M, 1.1B)
     const tiers = [
       { threshold: 1e9, suffix: "B" },
       { threshold: 1e6, suffix: "M" },
@@ -87,7 +129,6 @@
     for (const tier of tiers) {
       if (num >= tier.threshold) {
         const scaled = num / tier.threshold;
-        // X shows one decimal place under 100 (e.g., 1.2K, 14.5K) and whole numbers at 100+ (e.g., 125K)
         if (scaled < 100) {
           const rounded = Math.floor(scaled * 10) / 10;
           const text = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
@@ -100,20 +141,20 @@
     return String(num);
   }
 
-  function patchConfigMap(configMap) {
+  function forceFlagFalse(configMap, forceInsert) {
     if (!configMap || typeof configMap !== "object") return false;
-    let patched = false;
-    if (Object.prototype.hasOwnProperty.call(configMap, FLAG_KEY)) {
-      const entry = configMap[FLAG_KEY];
-      if (entry && typeof entry === "object" && "value" in entry) {
-        entry.value = false;
-        patched = true;
-      } else if (typeof entry === "boolean") {
-        configMap[FLAG_KEY] = false;
-        patched = true;
-      }
+    const hasKey = Object.prototype.hasOwnProperty.call(configMap, FLAG_KEY);
+    if (!hasKey && !forceInsert) return false;
+
+    const existing = configMap[FLAG_KEY];
+    if (existing && typeof existing === "object") {
+      configMap[FLAG_KEY] = { ...existing, value: false };
+    } else if (typeof existing === "boolean") {
+      configMap[FLAG_KEY] = false;
+    } else {
+      configMap[FLAG_KEY] = { value: false };
     }
-    return patched;
+    return true;
   }
 
   function patchFeatureSwitches(state) {
@@ -122,17 +163,12 @@
     if (!fs || typeof fs !== "object") return false;
 
     let patched = false;
-    if (patchConfigMap(fs.defaultConfig)) patched = true;
-    if (fs.user && patchConfigMap(fs.user.config)) patched = true;
-    if (patchConfigMap(fs.debug)) patched = true;
-    if (patchConfigMap(fs.customOverrides)) patched = true;
+    // Unconditionally force false in both defaultConfig and user.config when those maps exist
+    if (forceFlagFalse(fs.defaultConfig, true)) patched = true;
+    if (fs.user && forceFlagFalse(fs.user.config, true)) patched = true;
+    if (forceFlagFalse(fs.debug, false)) patched = true;
+    if (forceFlagFalse(fs.customOverrides, false)) patched = true;
 
-    // Also proactively ensure the switch is false in defaultConfig if present
-    if (fs.defaultConfig && typeof fs.defaultConfig === "object") {
-      if (!Object.prototype.hasOwnProperty.call(fs.defaultConfig, FLAG_KEY)) {
-        fs.defaultConfig[FLAG_KEY] = { value: false };
-      }
-    }
     return patched;
   }
 
@@ -141,7 +177,7 @@
     if (node.__typename === "TweetWithVisibilityResults" && node.tweet) {
       return node.tweet;
     }
-    if (node.tweet && typeof node.tweet === "object" && (node.tweet.rest_id || node.tweet.views)) {
+    if (node.tweet && typeof node.tweet === "object" && (node.tweet.rest_id || node.tweet.id_str || node.tweet.views)) {
       return node.tweet;
     }
     return node;
@@ -151,7 +187,6 @@
     if (!tweetId || count === null) return;
     const id = String(tweetId);
     const existing = cache.get(id);
-    // Prefer the fresher/larger view count if already cached, unless overwritten explicitly
     if (existing !== undefined) {
       cache.delete(id);
     }
@@ -168,14 +203,19 @@
     const unwrapped = unwrapTweetResult(tweetObj);
     if (!unwrapped || typeof unwrapped !== "object") return null;
 
-    // Check retweet target first so repost wrappers resolve to the original post's impressions
-    const retweetNode =
+    // Resolve reposts to the original post's impressions across both GraphQL and normalized React shapes
+    const retweetCandidates = [
+      unwrapped.retweeted_status,
+      unwrapped.retweeted_tweet,
       unwrapped.legacy &&
-      unwrapped.legacy.retweeted_status_result &&
-      unwrapped.legacy.retweeted_status_result.result;
-    if (retweetNode) {
-      const innerCount = extractTweetCount(retweetNode);
-      if (innerCount !== null) return innerCount;
+        unwrapped.legacy.retweeted_status_result &&
+        unwrapped.legacy.retweeted_status_result.result,
+    ];
+    for (let i = 0; i < retweetCandidates.length; i++) {
+      if (retweetCandidates[i]) {
+        const innerCount = extractTweetCount(retweetCandidates[i]);
+        if (innerCount !== null) return innerCount;
+      }
     }
 
     if (unwrapped.views && typeof unwrapped.views === "object") {
@@ -185,6 +225,16 @@
 
     if (unwrapped.ext_views && typeof unwrapped.ext_views === "object") {
       const parsed = parseViewCount(unwrapped.ext_views.count);
+      if (parsed !== null) return parsed;
+    }
+
+    if (unwrapped.viewCount !== undefined) {
+      const parsed = parseViewCount(unwrapped.viewCount);
+      if (parsed !== null) return parsed;
+    }
+
+    if (unwrapped.view_count !== undefined) {
+      const parsed = parseViewCount(unwrapped.view_count);
       if (parsed !== null) return parsed;
     }
 
@@ -213,20 +263,17 @@
       }
 
       const unwrapped = unwrapTweetResult(current);
-      if (unwrapped && unwrapped.rest_id) {
+      if (unwrapped && (unwrapped.rest_id || unwrapped.id_str)) {
         const count = extractTweetCount(unwrapped);
         if (count !== null) {
-          setCacheEntry(cache, unwrapped.rest_id, count, maxEntries);
-          extracted++;
-        }
-      }
-
-      // Also support normalized tweet objects keyed by id_str
-      if (typeof current.id_str === "string" && current.views && typeof current.views === "object") {
-        const count = parseViewCount(current.views.count);
-        if (count !== null) {
-          setCacheEntry(cache, current.id_str, count, maxEntries);
-          extracted++;
+          if (unwrapped.rest_id) {
+            setCacheEntry(cache, unwrapped.rest_id, count, maxEntries);
+            extracted++;
+          }
+          if (unwrapped.id_str && unwrapped.id_str !== unwrapped.rest_id) {
+            setCacheEntry(cache, unwrapped.id_str, count, maxEntries);
+            extracted++;
+          }
         }
       }
 
@@ -245,11 +292,15 @@
   const api = {
     SETTINGS_STORAGE_KEY,
     BRIDGE_SOURCE,
+    PAGE_SOURCE,
     FLAG_KEY,
     DEFAULT_SETTINGS,
     normalizeSettings,
     readCachedSettings,
+    isXApiUrl,
+    parseStatusUrl,
     parseViewCount,
+    parseViewsFromAriaLabel,
     formatExactCount,
     formatViewCount,
     patchFeatureSwitches,

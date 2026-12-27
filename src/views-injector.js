@@ -18,15 +18,17 @@
   let rafScheduled = false;
   let observer = null;
 
+  const stats = {
+    frontend: "unknown",
+    articlesFound: 0,
+    nativeCount: 0,
+    injectedCount: 0,
+    lastScanAt: 0,
+  };
+
   // --- 1. Passive GraphQL Response Observer (Zero extra requests) ---
 
-  function isXApiUrl(url) {
-    if (typeof url !== "string") return false;
-    return url.includes("/i/api/graphql/") || url.includes("/i/api/2/");
-  }
-
   function installNetworkObserver() {
-    // Wrap window.fetch read-only
     if (typeof window.fetch === "function" && !window.fetch.__xirWrapped) {
       const originalFetch = window.fetch;
       const wrappedFetch = function (...args) {
@@ -39,7 +41,7 @@
 
         const promise = originalFetch.apply(this, args);
 
-        if (isXApiUrl(requestUrl)) {
+        if (core.isXApiUrl(requestUrl)) {
           promise
             .then((response) => {
               if (!response || !response.ok) return;
@@ -67,7 +69,6 @@
       }
     }
 
-    // Wrap XMLHttpRequest read-only
     if (
       typeof window.XMLHttpRequest === "function" &&
       window.XMLHttpRequest.prototype &&
@@ -82,7 +83,7 @@
       };
 
       window.XMLHttpRequest.prototype.send = function (...args) {
-        if (isXApiUrl(this.__xirUrl)) {
+        if (core.isXApiUrl(this.__xirUrl)) {
           this.addEventListener("load", () => {
             try {
               if (this.status >= 200 && this.status < 300 && typeof this.responseText === "string") {
@@ -108,116 +109,218 @@
     if (!el || typeof el !== "object") return null;
     const keys = Object.keys(el);
     for (let i = 0; i < keys.length; i++) {
-      if (keys[i].startsWith("__reactFiber$") || keys[i].startsWith("__reactInternalInstance$")) {
-        return el[keys[i]];
+      const k = keys[i];
+      if (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) {
+        return el[k];
       }
     }
     return null;
   }
 
-  function extractCountFromProps(props) {
-    if (!props || typeof props !== "object") return null;
+  function extractFromProps(props) {
+    if (!props || typeof props !== "object") return { count: null, isFocal: false, tweetMeta: null };
 
-    // Live engagement updates take precedence when present
+    const isFocal = props.isFocalTweet === true || props.isFocal === true;
+    let count = null;
+    let tweetMeta = null;
+
     if (props.liveCounts && typeof props.liveCounts === "object") {
       const live = core.parseViewCount(props.liveCounts.viewCount);
-      if (live !== null) return live;
+      if (live !== null) count = live;
     }
 
-    // Check tweet object attached to props
-    const candidates = [props.tweet, props.tweetResult, props.data, props.item];
+    const candidates = [props.tweet, props.post, props.tweetResult, props.data, props.item];
     for (let i = 0; i < candidates.length; i++) {
       const candidate = candidates[i];
       if (!candidate || typeof candidate !== "object") continue;
 
-      if (candidate.retweeted_tweet && candidate.retweeted_tweet.views) {
-        const rtCount = core.parseViewCount(candidate.retweeted_tweet.views.count);
-        if (rtCount !== null) return rtCount;
+      if (count === null) {
+        const extracted = core.extractTweetCount(candidate);
+        if (extracted !== null) count = extracted;
       }
 
-      const count = core.extractTweetCount(candidate);
-      if (count !== null) return count;
+      if (!tweetMeta) {
+        const orig = candidate.retweeted_status || candidate.retweeted_tweet || candidate;
+        const id = orig.id_str || orig.rest_id || candidate.id_str || candidate.rest_id;
+        const screenName =
+          (orig.user && orig.user.screen_name) ||
+          (candidate.user && candidate.user.screen_name) ||
+          (orig.core &&
+            orig.core.user_results &&
+            orig.core.user_results.result &&
+            orig.core.user_results.result.legacy &&
+            orig.core.user_results.result.legacy.screen_name);
+        if (id && screenName) {
+          tweetMeta = {
+            handle: String(screenName),
+            tweetId: String(id),
+            analyticsPath: `/${screenName}/status/${id}/analytics`,
+          };
+        }
+      }
     }
 
-    if (props.views && typeof props.views === "object") {
-      const direct = core.parseViewCount(props.views.count);
-      if (direct !== null) return direct;
+    if (count === null && props.views && typeof props.views === "object") {
+      count = core.parseViewCount(props.views.count);
+    }
+    if (count === null && props.viewCount !== undefined) {
+      count = core.parseViewCount(props.viewCount);
     }
 
-    return null;
+    return { count, isFocal, tweetMeta };
   }
 
-  function readViewCountFromFiber(article, actionBar) {
+  function readFiberInfo(article, actionBar) {
     const startNodes = [actionBar, article];
+    let bestCount = null;
+    let isFocal = false;
+    let tweetMeta = null;
+
     for (let s = 0; s < startNodes.length; s++) {
       let fiber = getReactFiber(startNodes[s]);
       let steps = 0;
-      while (fiber && steps < 28) {
-        const count =
-          extractCountFromProps(fiber.memoizedProps) ??
-          extractCountFromProps(fiber.pendingProps);
-        if (count !== null) return count;
+      while (fiber && steps < 45) {
+        const p1 = extractFromProps(fiber.memoizedProps);
+        if (p1.isFocal) isFocal = true;
+        if (p1.tweetMeta && !tweetMeta) tweetMeta = p1.tweetMeta;
+        if (p1.count !== null) {
+          bestCount = bestCount !== null ? Math.max(bestCount, p1.count) : p1.count;
+        }
+
+        if (bestCount === null) {
+          const p2 = extractFromProps(fiber.pendingProps);
+          if (p2.isFocal) isFocal = true;
+          if (p2.tweetMeta && !tweetMeta) tweetMeta = p2.tweetMeta;
+          if (p2.count !== null) bestCount = p2.count;
+        }
+
         fiber = fiber.return;
         steps++;
       }
     }
+
+    return { count: bestCount, isFocal, tweetMeta };
+  }
+
+  // --- 3. Dual-Frontend DOM Inspection (Classic + Base UI/Tailwind) ---
+
+  function findTweetArticles() {
+    // Classic React Native Web frontend
+    const classic = document.querySelectorAll('article[data-testid="tweet"]');
+    if (classic.length > 0) {
+      stats.frontend = "classic";
+      return Array.from(classic);
+    }
+
+    // Redesigned Base UI / Tailwind frontend (no data-testid attributes)
+    const allArticles = document.querySelectorAll("article");
+    const matched = [];
+    for (let i = 0; i < allArticles.length; i++) {
+      const article = allArticles[i];
+      const group = findOwnActionBar(article);
+      if (group) {
+        matched.push(article);
+      }
+    }
+    if (matched.length > 0) {
+      stats.frontend = "base-ui";
+    }
+    return matched;
+  }
+
+  function findOwnActionBar(article) {
+    const groups = article.querySelectorAll('[role="group"]');
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      // Skip action bars belonging to nested quoted <article> cards
+      if (g.closest("article") !== article) continue;
+      // Confirm it looks like an engagement action bar (has like/reply/retweet controls or aria-label)
+      if (
+        g.querySelector('[data-testid="like"], [data-testid="unlike"], [data-testid="reply"], [data-engagement-action]') ||
+        g.hasAttribute("aria-label")
+      ) {
+        return g;
+      }
+    }
     return null;
   }
 
-  // --- 3. DOM Inspection & Native UI Rendering ---
+  function getTweetMeta(article, fiberMeta) {
+    // Prefer permalink wrapping <time> belonging to this article (not a nested quote)
+    const times = article.querySelectorAll("time");
+    for (let i = 0; i < times.length; i++) {
+      if (times[i].closest("article") !== article) continue;
+      const link = times[i].closest('a[href*="/status/"]');
+      if (link) {
+        const parsed = core.parseStatusUrl(link.getAttribute("href") || "");
+        if (parsed) return parsed;
+      }
+    }
 
-  function getTweetMeta(article) {
-    // Primary permalink carries a <time> element (avoids picking quoted tweet links)
-    const timeEl = article.querySelector("time");
-    const statusLink = timeEl ? timeEl.closest('a[href*="/status/"]') : null;
-    const fallbackLink = statusLink || article.querySelector('a[href*="/status/"]');
-    if (!fallbackLink) return null;
+    // Fallback: first status link owned by this article
+    const links = article.querySelectorAll('a[href*="/status/"]');
+    for (let i = 0; i < links.length; i++) {
+      if (links[i].closest("article") !== article) continue;
+      const parsed = core.parseStatusUrl(links[i].getAttribute("href") || "");
+      if (parsed) return parsed;
+    }
 
-    const href = fallbackLink.getAttribute("href") || "";
-    const match = href.match(/^\/([^/]+)\/status\/(\d+)/);
-    if (!match) return null;
-
-    return {
-      handle: match[1],
-      tweetId: match[2],
-      analyticsPath: `/${match[1]}/status/${match[2]}/analytics`,
-    };
+    return fiberMeta || null;
   }
 
-  function isFocalTweetOnDetailPage(article, tweetId) {
+  function isFocalTweetOnDetailPage(article, tweetId, fiberIsFocal) {
+    if (fiberIsFocal) return true;
+    if (!tweetId) return false;
+
     const pathMatch = window.location.pathname.match(/\/status\/(\d+)/);
     if (!pathMatch || pathMatch[1] !== tweetId) return false;
 
-    // On a detail page, the focal tweet displays its own analytics/views block near the timestamp
-    const existingAnalytics = article.querySelector(`a[href*="/status/${tweetId}/analytics"]`);
-    if (existingAnalytics && !existingAnalytics.hasAttribute(INJECTED_ATTR)) {
-      return true;
+    // On detail pages, X renders views near the timestamp or renders detail metric links
+    const analyticsLinks = article.querySelectorAll(`a[href*="/status/${tweetId}/analytics"]`);
+    for (let i = 0; i < analyticsLinks.length; i++) {
+      if (!analyticsLinks[i].closest(`[${INJECTED_ATTR}]`) && !analyticsLinks[i].closest('[role="group"]')) {
+        return true;
+      }
     }
 
-    // Focal tweets also render their timestamp as a full date link outside the author header
-    const hasDetailMetricRow = Boolean(article.querySelector('a[href$="/likes"], a[href$="/retweets"]'));
-    return hasDetailMetricRow;
+    return Boolean(article.querySelector('a[href$="/likes"], a[href$="/retweets"], a[href$="/quotes"]'));
   }
 
   function hasNativeAnalyticsInActionBar(actionBar) {
-    const links = actionBar.querySelectorAll('a[href$="/analytics"], [data-testid="analyticsButton"]');
-    for (let i = 0; i < links.length; i++) {
-      const el = links[i];
+    // Classic frontend: visible <a href=".../analytics"> or [data-testid="analyticsButton"]
+    const classicNodes = actionBar.querySelectorAll('a[href$="/analytics"], [data-testid="analyticsButton"]');
+    for (let i = 0; i < classicNodes.length; i++) {
+      const el = classicNodes[i];
       if (el.hasAttribute(INJECTED_ATTR) || el.closest(`[${INJECTED_ATTR}]`)) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width > 0 || rect.height > 0) return true;
     }
+
+    // New Base UI frontend: visible button with bar-chart icon or views aria-label
+    const buttons = actionBar.querySelectorAll("button, a");
+    for (let i = 0; i < buttons.length; i++) {
+      const el = buttons[i];
+      if (el.hasAttribute(INJECTED_ATTR) || el.closest(`[${INJECTED_ATTR}]`)) continue;
+      const aria = (el.getAttribute("aria-label") || "").toLowerCase();
+      const hasBarIcon = Boolean(el.querySelector('use[href="#icon-bar-chart"]'));
+      if (hasBarIcon || (aria.includes("view") && aria.includes("analytic"))) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 || rect.height > 0) return true;
+      }
+    }
+
     return false;
   }
 
   function detectActionColor(actionBar) {
     const sampleBtn =
       actionBar.querySelector('[data-testid="reply"]') ||
-      actionBar.querySelector('[data-testid="retweet"]') ||
-      actionBar.querySelector('[data-testid="like"]');
+      actionBar.querySelector('[data-testid="like"]') ||
+      actionBar.querySelector('[data-engagement-action="reply"] button') ||
+      actionBar.querySelector('[data-engagement-action="like"] button') ||
+      actionBar.querySelector("button");
     if (!sampleBtn) return "rgb(113, 118, 123)";
-    const color = window.getComputedStyle(sampleBtn).color;
-    return color || "rgb(113, 118, 123)";
+    return window.getComputedStyle(sampleBtn).color || "rgb(113, 118, 123)";
   }
 
   function getPageLocale() {
@@ -229,9 +332,10 @@
     const displayText = core.formatViewCount(count, currentSettings.numberFormat, locale);
     const exactText = core.formatExactCount(count, locale);
     const inheritedColor = detectActionColor(actionBar);
+    const isBaseUI = Boolean(actionBar.querySelector("[data-engagement-action]"));
 
     const wrapper = document.createElement("div");
-    wrapper.className = "xir-views-slot";
+    wrapper.className = isBaseUI ? "xir-views-slot min-w-0 flex-1" : "xir-views-slot";
     wrapper.setAttribute(INJECTED_ATTR, "true");
     wrapper.setAttribute(TWEET_ID_ATTR, meta.tweetId);
     wrapper.setAttribute(COUNT_ATTR, String(count));
@@ -244,7 +348,6 @@
     link.setAttribute("title", `${exactText} views`);
     link.style.color = inheritedColor;
 
-    // Prevent clicking the analytics link from bubbling into the tweet card navigation
     link.addEventListener("click", (event) => {
       event.stopPropagation();
     });
@@ -304,11 +407,11 @@
   }
 
   function insertIntoActionBar(actionBar, slot) {
-    // Place right after Like/Unlike slot to match X's original action-bar order:
-    // Reply · Repost · Like · Views · [Grok] · Bookmark · Share
+    // Support both Classic X ([data-testid="like"/"unlike"]) and redesigned Base UI ([data-engagement-action="like"])
     const likeControl =
       actionBar.querySelector('[data-testid="like"]') ||
-      actionBar.querySelector('[data-testid="unlike"]');
+      actionBar.querySelector('[data-testid="unlike"]') ||
+      actionBar.querySelector('[data-engagement-action="like"]');
 
     if (likeControl) {
       let likeContainer = likeControl;
@@ -332,7 +435,7 @@
   }
 
   function processArticle(article) {
-    const actionBar = article.querySelector('[role="group"]');
+    const actionBar = findOwnActionBar(article);
     if (!actionBar) return;
 
     const existingSlot = actionBar.querySelector(`[${INJECTED_ATTR}]`);
@@ -342,28 +445,38 @@
       return;
     }
 
-    const meta = getTweetMeta(article);
+    const fiberInfo = readFiberInfo(article, actionBar);
+    const meta = getTweetMeta(article, fiberInfo.tweetMeta);
     if (!meta) return;
 
-    // Never duplicate on focal post detail pages or when X natively renders ActionAnalytics
-    if (isFocalTweetOnDetailPage(article, meta.tweetId) || hasNativeAnalyticsInActionBar(actionBar)) {
+    // Never duplicate when focal tweet or X's native analytics button is already rendered
+    if (isFocalTweetOnDetailPage(article, meta.tweetId, fiberInfo.isFocal)) {
       if (existingSlot) existingSlot.remove();
       return;
     }
 
-    // Read official view count from React Fiber (including live updates) or passive GraphQL cache
-    const fiberCount = readViewCountFromFiber(article, actionBar);
-    if (fiberCount !== null) {
-      core.setCacheEntry(viewCountCache, meta.tweetId, fiberCount, MAX_CACHE_ENTRIES);
+    if (hasNativeAnalyticsInActionBar(actionBar)) {
+      stats.nativeCount++;
+      if (existingSlot) existingSlot.remove();
+      return;
     }
 
+    // Gather count from all 4 local zero-request sources:
+    // 1. React Fiber / liveCounts
+    // 2. Passive GraphQL cache
+    // 3. Action bar aria-label (present in DOM on redesigned X and some classic cards)
+    // 4. __INITIAL_STATE__ seed
+    const ariaCount = core.parseViewsFromAriaLabel(actionBar.getAttribute("aria-label") || "");
+    const fiberCount = fiberInfo.count;
     const cachedCount = viewCountCache.get(meta.tweetId);
-    const viewCount =
-      fiberCount !== null && cachedCount !== undefined
-        ? Math.max(fiberCount, cachedCount)
-        : fiberCount ?? cachedCount ?? null;
 
-    if (viewCount === null) return;
+    const candidates = [fiberCount, cachedCount, ariaCount].filter(
+      (n) => typeof n === "number" && Number.isFinite(n)
+    );
+    if (candidates.length === 0) return;
+
+    const viewCount = Math.max(...candidates);
+    core.setCacheEntry(viewCountCache, meta.tweetId, viewCount, MAX_CACHE_ENTRIES);
 
     if (existingSlot) {
       updateExistingSlot(existingSlot, meta, viewCount, actionBar);
@@ -371,16 +484,24 @@
       const slot = createViewsSlot(meta, viewCount, actionBar);
       insertIntoActionBar(actionBar, slot);
     }
+    stats.injectedCount++;
   }
 
   function scanTimeline() {
     rafScheduled = false;
+    stats.articlesFound = 0;
+    stats.nativeCount = 0;
+    stats.injectedCount = 0;
+    stats.lastScanAt = Date.now();
+
     if (!currentSettings.enabled) {
       removeAllInjectedSlots();
       return;
     }
 
-    const articles = document.querySelectorAll('article[data-testid="tweet"]');
+    const articles = findTweetArticles();
+    stats.articlesFound = articles.length;
+
     for (let i = 0; i < articles.length; i++) {
       try {
         processArticle(articles[i]);
@@ -396,25 +517,46 @@
     window.requestAnimationFrame(scanTimeline);
   }
 
-  // --- 4. Settings Listener & Lifecycle ---
+  // --- 4. Settings Listener, Diagnostics & Lifecycle ---
+
+  function getDebugSnapshot() {
+    return {
+      settings: { ...currentSettings },
+      flagPatched: Boolean(globalThis.__XIR_FLAG_PATCHED__),
+      cacheSize: viewCountCache.size,
+      ...stats,
+    };
+  }
+
+  globalThis.__XIR_DEBUG__ = getDebugSnapshot;
 
   window.addEventListener("message", (event) => {
     if (event.source !== window || event.origin !== window.location.origin) return;
     const data = event.data;
-    if (!data || data.source !== core.BRIDGE_SOURCE || data.type !== "SETTINGS_UPDATE") return;
+    if (!data || data.source !== core.BRIDGE_SOURCE) return;
 
-    currentSettings = core.normalizeSettings(data.settings);
-    if (!currentSettings.enabled) {
-      removeAllInjectedSlots();
-    } else {
-      scheduleScan();
+    if (data.type === "SETTINGS_UPDATE") {
+      currentSettings = core.normalizeSettings(data.settings);
+      if (!currentSettings.enabled) {
+        removeAllInjectedSlots();
+      } else {
+        scheduleScan();
+      }
+    } else if (data.type === "STATUS_REQUEST") {
+      window.postMessage(
+        {
+          source: core.PAGE_SOURCE,
+          type: "STATUS_RESPONSE",
+          status: getDebugSnapshot(),
+        },
+        window.location.origin
+      );
     }
   });
 
   function startObserver() {
     if (observer || !document.body) return;
 
-    // Seed cache from __INITIAL_STATE__ if available
     if (window.__INITIAL_STATE__) {
       core.extractViewsFromPayload(window.__INITIAL_STATE__, viewCountCache, MAX_CACHE_ENTRIES);
     }
@@ -432,12 +574,12 @@
     observer.observe(document.body, { childList: true, subtree: true });
     scheduleScan();
 
-    // Lightweight periodic refresh for live count updates on visible posts
+    // Lightweight periodic refresh for live count updates and delayed SPA hydration
     window.setInterval(() => {
       if (currentSettings.enabled && document.visibilityState === "visible") {
         scheduleScan();
       }
-    }, 4000);
+    }, 2500);
   }
 
   // Install passive network observer immediately at document_start
